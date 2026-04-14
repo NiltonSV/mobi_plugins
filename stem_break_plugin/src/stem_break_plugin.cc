@@ -1,62 +1,173 @@
 #include "stem_break_plugin/stem_break_plugin.hh"
 
+#include "stem_break_plugin/grasp_utils.hh"
+
 namespace mobi_plugins
 {
 
 StemBreakPlugin::StemBreakPlugin()
-{}
-
-void StemBreakPlugin::Configure(const gz::sim::Entity &_entity,
-  const std::shared_ptr<const sdf::Element> &_sdf,
-  gz::sim::EntityComponentManager &_ecm,
-  gz::sim::EventManager &_eventMgr)
 {
-  if (_sdf->HasElement("break_threshold")) {
-    break_threshold_ = _sdf->Get<double>("break_threshold");
+  gzmsg << "[StemBreakPlugin] Loaded." << std::endl;
+}
+
+void StemBreakPlugin::Configure(const gz::sim::Entity& /*_entity*/,
+  const std::shared_ptr<const sdf::Element>& _sdf,
+  gz::sim::EntityComponentManager& _ecm,
+  gz::sim::EventManager& /*_eventMgr*/)
+{
+  (void) _ecm;
+  if (_sdf->HasElement("break_force_threshold")) {
+    break_force_threshold_ = _sdf->Get<double>("break_force_threshold");
   }
-  if (_sdf->HasElement("stem_joint_name_prefix")) {
-    stem_joint_name_prefix_ = _sdf->Get<std::string>("stem_joint_name_prefix");
+  if (_sdf->HasElement("break_persistence_ticks")) {
+    break_persistence_ticks_ = _sdf->Get<int>("break_persistence_ticks");
   }
   if (_sdf->HasElement("scan_for_new_stem_joints")) {
     scan_for_new_stem_joints_ = _sdf->Get<bool>("scan_for_new_stem_joints");
   }
-  if (_sdf->HasElement("apple_model_prefix")) {
-    apple_model_prefix_ = _sdf->Get<std::string>("apple_model_prefix");
+  if (_sdf->HasElement("fruit_model_name_prefix")) {
+    fruit_model_name_prefix_ = _sdf->Get<std::string>("fruit_model_name_prefix");
   }
-  if (_sdf->HasElement("stem_link")) {
-    stem_link_ = _sdf->Get<std::string>("stem_link");
+  if (_sdf->HasElement("stem_joint_name")) {
+    stem_joint_name_ = _sdf->Get<std::string>("stem_joint_name");
   }
-  if (_sdf->HasElement("tree_model")) {
-    tree_model_ = _sdf->Get<std::string>("tree_model");
+  if (_sdf->HasElement("stem_link_name")) {
+    stem_link_name_ = _sdf->Get<std::string>("stem_link_name");
   }
-  if (_sdf->HasElement("tree_link")) {
-    tree_link_ = _sdf->Get<std::string>("tree_link");
+  if (_sdf->HasElement("tree_model_name")) {
+    tree_model_name_ = _sdf->Get<std::string>("tree_model_name");
   }
-
+  if (_sdf->HasElement("tree_link_name")) {
+    tree_link_name_ = _sdf->Get<std::string>("tree_link_name");
+  }
+  if (_sdf->HasElement("eef_link_name")) {
+    eef_link_name_ = _sdf->Get<std::string>("eef_link_name");
+  }
 }
 
-void StemBreakPlugin::scan_stem_joints(gz::sim::EntityComponentManager &_ecm)
+void StemBreakPlugin::PreUpdate(const gz::sim::UpdateInfo& /*_info*/,
+  gz::sim::EntityComponentManager& _ecm)
+{
+  if (count < 1) {
+    scan_stem_joints(_ecm);
+  } else if (scan_for_new_stem_joints_ && !count%1000) {
+    scan_stem_joints(_ecm);
+  }
+
+  if (joint_to_break_copy_ != gz::sim::kNullEntity) {
+    const auto *nameComp = _ecm.Component<gz::sim::components::Name>(joint_to_break_);
+    gzdbg << "[StemBreakPlugin] Breaking joint: "
+          << nameComp->Data() << std::endl;
+
+    // Remove monitored and detachable joints from ecm
+    // _ecm.RequestRemoveEntity(joint_to_break_, true);
+    _ecm.RequestRemoveEntity(detachable_joint_by_stem_joint_[joint_to_break_], true);
+
+    std::cout << "Det Joint removed" << std::endl;
+
+    eef_attachment_joint_entity_ = _ecm.CreateEntity();
+    grasp_utils::attach_to_eef(
+      outputPub_, _ecm,
+      eef_attachment_joint_entity_, eef_link_name_,
+      fruit_link_by_stem_joint_[joint_to_break_]);
+
+    std::cout << "EEF Joint added" << std::endl;
+
+    // Clear remove entities from memory
+    monitored_joints_.erase(
+      std::remove(monitored_joints_.begin(),
+                  monitored_joints_.end(), joint_to_break_),
+                  monitored_joints_.end());
+    detachable_joint_by_stem_joint_.erase(joint_to_break_);
+    joint_to_break_copy_ = gz::sim::kNullEntity;
+  }
+
+  if (attached_) {
+    double magnitude = grasp_utils::get_force_magnitude(_ecm, joint_to_break_);
+
+    gzdbg << "Attached force: "<< magnitude << std::endl;
+
+    if (magnitude < 2) {
+      ++tick;
+      if (tick > 25) {
+        gzmsg << "Detaching object ..." << std::endl;
+        grasp_utils::detach_from_eef(_ecm, eef_attachment_joint_entity_);
+        attached_ = false;
+        tick = 0;
+        joint_to_break_ = gz::sim::kNullEntity;
+        gzmsg << "Object detached." << std::endl;
+      }
+    } else {
+      tick = 0;
+    }
+  }
+}
+
+void StemBreakPlugin::PostUpdate(const gz::sim::UpdateInfo& /*_info*/,
+  const gz::sim::EntityComponentManager &_ecm)
+{
+  if (count < 1000) {
+    ++count;
+    return;
+  }
+
+  if (attached_) {
+    return;
+  }
+
+  int total = monitored_joints_.size();
+  int current_joint = 0;
+
+  // Only works for one joint at the moment
+  // TODO: Implement a multi-joint force checker
+  for (auto monitored_joint: monitored_joints_) {
+    ++current_joint;
+    double magnitude = grasp_utils::get_force_magnitude(_ecm, monitored_joint);
+
+    if (magnitude > break_force_threshold_)
+    {
+      gzdbg << "Tick: " << tick << ", Force: "<< magnitude << std::endl;
+      if (tick < break_persistence_ticks_) {
+        ++tick;
+        return;
+      }
+      // Reset tick after adding the joint to break
+      std::cout << "Threshold broken." << std::endl;
+      joint_to_break_ = monitored_joint;
+      joint_to_break_copy_ = joint_to_break_;
+      attached_ = true;
+      tick = 0;
+    }
+    // Reset tick counter if no joint exceeded threshold in this cycle
+    if (current_joint == total) {
+      tick = 0;
+    }
+  }
+}
+
+void StemBreakPlugin::scan_stem_joints(gz::sim::EntityComponentManager& ecm)
 {
   // Only look for joints
-  _ecm.Each<gz::sim::components::Name, gz::sim::components::Joint>(
-    [this](const gz::sim::Entity &_entity,
-      const gz::sim::components::Name * _name,
-      const gz::sim::components::Joint *) -> bool
+  ecm.Each<gz::sim::components::Name, gz::sim::components::Joint>(
+    [this](const gz::sim::Entity& _entity,
+      const gz::sim::components::Name* _name,
+      const gz::sim::components::Joint*) -> bool
     {
       const std::string& joint_name = _name->Data();
 
-      // Skip joint if it does not match the prefix
-      if (joint_name.find(stem_joint_name_prefix_) == std::string::npos) {
+      // Skip joint if it does not match the name
+      if (joint_name.find(stem_joint_name_) == std::string::npos) {
         return true;
       }
 
+      // Avoid duplicate registration
       auto is_monitored = std::find(
         monitored_joints_.begin(),
         monitored_joints_.end(),
         _entity);
 
       if (is_monitored == monitored_joints_.end()) {
-        std::cout << "JointName: " << joint_name << std::endl;
+        gzdbg << "Joint Found: " << joint_name << std::endl;
         monitored_joints_.push_back(_entity);
       }
 
@@ -64,152 +175,70 @@ void StemBreakPlugin::scan_stem_joints(gz::sim::EntityComponentManager &_ecm)
     }
   );
 
-}
-
-void StemBreakPlugin::create_detachable_joint(
-  gz::sim::EntityComponentManager &_ecm,
-  const gz::sim::Entity& _entity,
-  const int index)
-{
-  auto childModelEntity = _ecm.EntityByComponents(
-    gz::sim::components::Model(),
-    gz::sim::components::Name(apple_model_prefix_+std::to_string(index)));
-
-  auto parentModelEntity = _ecm.EntityByComponents(
-    gz::sim::components::Model(),
-    gz::sim::components::Name(tree_model_));
-
-  auto parentLinkEntity = _ecm.EntityByComponents(
-    gz::sim::components::Link(), gz::sim::components::ParentEntity(parentModelEntity),
-    gz::sim::components::Name(tree_link_));
-
-  auto childLinkEntity = _ecm.EntityByComponents(
-    gz::sim::components::Link(), gz::sim::components::ParentEntity(childModelEntity),
-    gz::sim::components::Name(stem_link_));
-
-  auto detachableJointEntity = _ecm.CreateEntity();
-
-  _ecm.CreateComponent(
-    detachableJointEntity,
-    gz::sim::components::DetachableJoint({parentLinkEntity, childLinkEntity, "fixed"}));
-  _ecm.CreateComponent(
-    detachableJointEntity,
-    gz::sim::components::Name("tree_stem_joint_"+std::to_string(index)));
-  std::atomic<bool> attachRequested{true};
-  std::atomic<bool> isAttached{true};
-  gz::msgs::StringMsg detachedStateMsg;
-  detachedStateMsg.set_data("attached");
-
-  outputPub_.Publish(detachedStateMsg);
-
-  detachable_joints_[_entity] = detachableJointEntity;
-  child_detachable_joints_[_entity] = childLinkEntity;
-
-  // _ecm.RequestRemoveEntity(detachableJointEntity, true);
-}
-
-void StemBreakPlugin::attach_detach_to_eef(
-  gz::sim::EntityComponentManager &_ecm,
-  gz::sim::Entity& _entity)
-{
-  auto parentLinkEntity = _ecm.EntityByComponents(
-    gz::sim::components::Link(),
-    gz::sim::components::Name("arm_end_effector_link"));
-
-  auto detachableJointEntity = _ecm.CreateEntity();
-
-  _ecm.CreateComponent(
-    detachableJointEntity,
-    gz::sim::components::DetachableJoint({parentLinkEntity, _entity, "fixed"}));
-  std::atomic<bool> attachRequested{true};
-  std::atomic<bool> isAttached{true};
-  gz::msgs::StringMsg detachedStateMsg;
-  detachedStateMsg.set_data("attached");
-
-  outputPub_.Publish(detachedStateMsg);
-
-  attached_joint_ = detachableJointEntity;
-
-  // _ecm.RequestRemoveEntity(detachableJointEntity, true);
-}
-
-void StemBreakPlugin::PreUpdate(const gz::sim::UpdateInfo &_info,
-  gz::sim::EntityComponentManager &_ecm)
-{
-  if (scan_for_new_stem_joints_) {
-    scan_stem_joints(_ecm);
-  }
-
-  if (attached && (count % 100000)) {
-    _ecm.RequestRemoveEntity(attached_joint_, true);
-    attached = false;
-  }
-
-  index = 0;
-
-  for (auto jointEntity: monitored_joints_) {
-    if (!_ecm.Component<gz::sim::components::JointTransmittedWrench>(jointEntity)) {
-      _ecm.CreateComponent(jointEntity, gz::sim::components::JointTransmittedWrench());
-      std::cout << "[StemBreakPlugin] Enabled wrench on joint entity: "
-            << jointEntity << std::endl;
-    }
-    if (!detachable_joints_[jointEntity]) {
-      std::cout << "[StemBreakPlugin] Created detachable joint entity: tree_stem_joint_"
-            << index << std::endl;
-      create_detachable_joint(_ecm, jointEntity, index);
+  // Initializes Wrench and Detachable Joint for each monitored joint
+  int index = 0;
+  for (auto monitored_joint: monitored_joints_) {
+    enable_wrench_if_not_enabled(ecm, monitored_joint, index);
+    if (!detachable_joint_by_stem_joint_[monitored_joint]) {
+      create_tree_fruit_detachable_joint(ecm, monitored_joint, index);
     }
     ++index;
   }
-
-  for (auto jointToBreak: joints_to_break_) {
-    auto *nameComp = _ecm.Component<gz::sim::components::Name>(jointToBreak);
-    if (nameComp)
-    {
-      std::cout << "[StemBreakPlugin] Breaking joint: "
-            << nameComp->Data() << std::endl;
-    }
-
-    _ecm.RequestRemoveEntity(jointToBreak, true);
-
-    if (!attached) {
-      attach_detach_to_eef(_ecm, child_detachable_joints_[jointToBreak]);
-      attached = true;
-    }
-
-    _ecm.RequestRemoveEntity(detachable_joints_[jointToBreak], true);
-
-    monitored_joints_.erase(
-      std::remove(monitored_joints_.begin(),
-                  monitored_joints_.end(), jointToBreak),
-      monitored_joints_.end());
-  }
-
-  joints_to_break_.clear();
-  ++count;
-
 }
 
-void StemBreakPlugin::PostUpdate(const gz::sim::UpdateInfo &_info,
-  const gz::sim::EntityComponentManager &_ecm)
+void StemBreakPlugin::create_tree_fruit_detachable_joint(
+  gz::sim::EntityComponentManager& ecm,
+  const gz::sim::Entity& joint_entity,
+  const int index)
 {
-  for (auto JointEntity: monitored_joints_) {
-    auto* wrench = _ecm.Component<gz::sim::components::JointTransmittedWrench>(JointEntity);
+  tree_stem_joint_name_ = "tree_stem_joint_" + std::to_string(index);
 
-    if (!wrench) {
-      continue;
-    }
+  auto childModelEntity = ecm.EntityByComponents(
+    gz::sim::components::Model(),
+    gz::sim::components::Name(fruit_model_name_prefix_+std::to_string(index)));
 
-    const auto &force = wrench->Data().force();
-    double magnitude = std::sqrt(
-      force.x() * force.x() +
-      force.y() * force.y() +
-      force.z() * force.z());
+  auto parentModelEntity = ecm.EntityByComponents(
+    gz::sim::components::Model(),
+    gz::sim::components::Name(tree_model_name_));
 
-    if (magnitude > this->break_threshold_)
-    {
-      std::cout << "Force: "<< magnitude << std::endl;
-      joints_to_break_.push_back(JointEntity);
-    }
+  auto parentLinkEntity = ecm.EntityByComponents(
+    gz::sim::components::Link(), gz::sim::components::ParentEntity(parentModelEntity),
+    gz::sim::components::Name(tree_link_name_));
+
+  auto childLinkEntity = ecm.EntityByComponents(
+    gz::sim::components::Link(), gz::sim::components::ParentEntity(childModelEntity),
+    gz::sim::components::Name(stem_link_name_));
+
+  auto detachableJointEntity = ecm.CreateEntity();
+
+  ecm.CreateComponent(
+    detachableJointEntity,
+    gz::sim::components::DetachableJoint({parentLinkEntity, childLinkEntity, "fixed"}));
+  ecm.CreateComponent(
+    detachableJointEntity,
+    gz::sim::components::Name("tree_stem_joint_"+std::to_string(index)));
+  gz::msgs::StringMsg detachedStateMsg;
+  detachedStateMsg.set_data("attached");
+
+  outputPub_.Publish(detachedStateMsg);
+
+  detachable_joint_by_stem_joint_[joint_entity] = detachableJointEntity;
+  fruit_link_by_stem_joint_[joint_entity] = childLinkEntity;
+
+  gzdbg << "[StemBreakPlugin] Created detachable joint entity: "
+        << tree_stem_joint_name_ << std::endl;
+}
+
+void StemBreakPlugin::enable_wrench_if_not_enabled(
+  gz::sim::EntityComponentManager& ecm,
+  const gz::sim::Entity& joint_entity,
+  const int index)
+{
+  if (!ecm.Component<gz::sim::components::JointTransmittedWrench>(joint_entity)) {
+    ecm.CreateComponent(joint_entity, gz::sim::components::JointTransmittedWrench());
+
+    gzdbg << "[StemBreakPlugin] Enabled wrench on joint "
+          << joint_entity << " for " << fruit_model_name_prefix_ << index << std::endl;
   }
 }
 

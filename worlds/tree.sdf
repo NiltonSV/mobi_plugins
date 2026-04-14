@@ -25,13 +25,15 @@
 
     <!-- CUSTOM PLUGINS -->
     <plugin filename="StemBreakPlugin" name="mobi_plugins::StemBreakPlugin">
-      <break_threshold>10</break_threshold>
-      <stem_joint_name_prefix>apple_stem_joint</stem_joint_name_prefix>
-      <scan_for_new_stem_joints>true</scan_for_new_stem_joints>
-      <apple_model_prefix>Apple_</apple_model_prefix>
-      <stem_link>apple_stem_link</stem_link>
-      <tree_model>ApplePlant_1</tree_model>
-      <tree_link>apple_plant_link</tree_link>
+      <break_force_threshold>30</break_force_threshold>
+      <break_persistence_ticks>30</break_persistence_ticks>
+      <scan_for_new_stem_joints>false</scan_for_new_stem_joints>
+      <fruit_model_name_prefix>Apple_</fruit_model_name_prefix>
+      <stem_joint_name>apple_stem_joint</stem_joint_name>
+      <stem_link_name>apple_stem_link</stem_link_name>
+      <tree_model_name>ApplePlant_1</tree_model_name>
+      <tree_link_name>apple_plant_link</tree_link_name>
+      <tree_link_name>arm_end_effector_link</tree_link_name>
     </plugin>
 
     <model name='ground_plane'>

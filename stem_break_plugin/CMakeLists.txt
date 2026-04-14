@@ -12,7 +12,7 @@ find_package(gz-plugin2 REQUIRED COMPONENTS register)
 find_package(gz-common5 REQUIRED)
 
 # CREATE THE GZ PLUGIN LIBRARY
-add_library(StemBreakPlugin SHARED src/stem_break_plugin.cc)
+add_library(StemBreakPlugin SHARED src/stem_break_plugin.cc src/grasp_utils.cc)
 set_property(TARGET StemBreakPlugin PROPERTY CXX_STANDARD 17)
 
 target_link_libraries(StemBreakPlugin
